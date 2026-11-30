@@ -162,6 +162,56 @@ def aes_ctr(key: bytes, iv: bytes, data: bytes) -> bytes:
     return c.update(data) + c.finalize()
 
 
+# Communication keys the remote holds for a bridge address (given to it with 0F 20 09 / 0F 20 08,
+# as the app does for encrypted SwitchBot devices). The remote sends a number page's value
+# (+ and - on a 0xF4 tile) only to an address it holds a key for, and then talks to that address
+# like the app talks to an encrypted device: an unencrypted IV request, then AES-128-CTR frames.
+_COMM_KEY_STORE = pathlib.Path("/data/comm_keys.json")
+IV_REQUEST = bytes.fromhex("570000000f2103")      # + key id
+NUMBER_VALUE_COMMAND = bytes.fromhex("0f780e")    # + value x10, big-endian (the app's TRV command)
+
+
+class CommKeys:
+    """Keys per served address, kept in the add-on's own store across restarts."""
+
+    def __init__(self, path: pathlib.Path | None = None) -> None:
+        self._path = path or _COMM_KEY_STORE
+        self._keys: dict[str, tuple[int, bytes]] = {}
+        try:
+            saved = json.loads(self._path.read_text())
+        except (OSError, ValueError):
+            saved = {}
+        if isinstance(saved, dict):
+            for address, entry in saved.items():
+                with suppress(KeyError, TypeError, ValueError):
+                    self._keys[hci_multi.normalise(address)] = (
+                        int(entry["key_id"]), bytes.fromhex(entry["key"]))
+
+    def get(self, address: str) -> tuple[int, bytes] | None:
+        return self._keys.get(hci_multi.normalise(address or ""))
+
+    def set(self, address: str, key_id: int | None, key_hex: str | None) -> None:
+        """Keep (or, without a key, forget) the key the remote was given for `address`."""
+        if not hci_multi.is_address(address):
+            raise ValueError("comm key needs a valid address")
+        compact = hci_multi.normalise(address)
+        if key_hex:
+            key = bytes.fromhex(key_hex)
+            if len(key) != 16 or key_id is None or not 0 <= int(key_id) <= 0xFF:
+                raise ValueError("comm key needs a 16-byte key and a one-byte key id")
+            self._keys[compact] = (int(key_id), key)
+        else:
+            self._keys.pop(compact, None)
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            _write_json_atomically(self._path, {
+                address: {"key_id": key_id, "key": key.hex()}
+                for address, (key_id, key) in self._keys.items()
+            })
+        except OSError as err:
+            _LOG.warning("could not persist the communication keys: %s", err)
+
+
 # A native WoStrip/WoFloorLamp remote sends the original device command (opcode 0F 49 01 ..)
 # directly on press. These byte strings are recovered from StripKeyHandler in the app bundle and
 # the direct plaintext transport was confirmed by a live WoRWS -> bridge ATT Write Command.
@@ -227,8 +277,15 @@ BUTTON_FUNCTION_NAMES = {
 ALL_BUTTON_TYPES = list(dict.fromkeys(
     [name for _, name in LIGHT_CMDS]
     + list(BUTTON_FUNCTION_NAMES.values())
-    + ["OPEN", "CLOSE", "UNLOCK", "LOCK", "POSITION", "UNKNOWN"]
+    + ["OPEN", "CLOSE", "UNLOCK", "LOCK", "POSITION", "NUMBER", "UNKNOWN"]
 ))
+
+
+def decode_number(plaintext: bytes) -> float | None:
+    """The value a number page (+/-) sends: `0F 78 0E <value x10, big-endian>`."""
+    if plaintext[:3] == NUMBER_VALUE_COMMAND and len(plaintext) >= 5:
+        return int.from_bytes(plaintext[3:5], "big") / 10
+    return None
 
 
 def decode_button(
@@ -325,11 +382,53 @@ def _write_json_atomically(path: pathlib.Path, payload) -> None:
 class SwitchBotDevice:
     """Receive open button commands from WoRWS Native remotes."""
 
-    def __init__(self, notify, on_button) -> None:
+    def __init__(self, notify, on_button, address_of=None, keys: CommKeys | None = None,
+                 on_number=None) -> None:
         self._notify = notify
         self._on_button = on_button
+        self._address_of = address_of or (lambda: "")
+        self._keys = keys
+        self._on_number = on_number
+        self._iv: bytes | None = None
         self._last_command: bytes | None = None
         self._last_command_at = 0.0
+
+    def _key(self) -> tuple[str, tuple[int, bytes] | None]:
+        address = str(self._address_of() or "")
+        return address, (self._keys.get(address) if self._keys is not None else None)
+
+    def _on_encrypted(self, raw: bytes) -> bool:
+        """Answer the IV request and decrypt the frames of an address the remote holds a key for."""
+        address, entry = self._key()
+        if entry is None:
+            return False
+        key_id, key = entry
+        if raw[:7] == IV_REQUEST and len(raw) == 8:
+            if raw[7] != key_id:
+                _LOG.warning("IV request for key id %02x on %s, which has key id %02x",
+                             raw[7], address, key_id)
+                return False
+            # The reply carries the session IV in bytes 4..19 (the app's getRandom), after a
+            # success byte.
+            self._iv = os.urandom(16)
+            self._notify(b"\x01\x00\x00\x00" + self._iv)
+            _LOG.info("IV request on %s answered (key id %02x)", address, key_id)
+            return True
+        if len(raw) > 4 and raw[0] == 0x57 and raw[1] == key_id and self._iv is not None:
+            if raw[2:4] != self._iv[:2]:
+                _LOG.warning("encrypted write on %s does not carry this session's IV: %s",
+                             address, raw.hex())
+            plaintext = aes_ctr(key, self._iv, raw[4:])
+            _LOG.info(">>> ENCRYPTED on %s: %s", address, plaintext.hex())
+            # An encrypted device answers with a success byte, the key id and the IV's first two
+            # bytes; the body is left out, as the remote does for a bare result.
+            self._notify(bytes([0x01, key_id]) + self._iv[:2])
+            if self._is_immediate_retry(plaintext):
+                _LOG.info("duplicate encrypted command acknowledged without a second HA event")
+            elif self._on_number is not None:
+                self._on_number(address, plaintext)
+            return True
+        return False
 
     def _is_immediate_retry(self, command: bytes) -> bool:
         """Recognize the firmware retry caused by a late/lost application ACK."""
@@ -341,6 +440,9 @@ class SwitchBotDevice:
 
     def on_write(self, raw: bytes) -> None:
         _LOG.info("REMOTE wrote: %s", raw.hex())
+        # Checked first: with key id 0x0F an encrypted frame would also start with 57 0F.
+        if self._on_encrypted(raw):
+            return
         # Native device pages carry their target's command verbatim. Unlike phone -> WoRWS control
         # traffic, the observed WoStrip press is not wrapped in the 0x95 AES session protocol.
         if len(raw) >= 3 and (raw[:2] == b"\x57\x0f" or raw[:3] == BRIDGE_EVENT_MAGIC_V3):
@@ -694,14 +796,14 @@ class Mqtt:
                 return
             request_id = str(payload.get("request_id", ""))
             action = str(payload.get("action", ""))
-            if action in {"addresses", "check_address"}:
+            if action in {"addresses", "check_address", "comm_key"}:
                 meant_for = str(payload.get("adapter_address") or "")
                 if meant_for and hci_multi.normalise(meant_for) != hci_multi.normalise(adapter_address):
                     return
             ok = False
             error = ""
             try:
-                if action not in {"addresses", "check_address"}:
+                if action not in {"addresses", "check_address", "comm_key"}:
                     raise ValueError(f"unsupported bridge action: {action}")
                 ok = bool(handler(action, payload))
             except Exception as err:  # noqa: BLE001 - report control failure over MQTT
@@ -909,6 +1011,7 @@ class Mqtt:
         raw_hex: str,
         remote_id: str | None = None,
         remote_slot: int | None = None,
+        extra: dict | None = None,
     ) -> None:
         payload: dict[str, object] = {
             "button": label,
@@ -920,6 +1023,7 @@ class Mqtt:
         except ValueError:
             metadata = {"command": raw_hex, "metadata_version": 0}
         payload.update(metadata)
+        payload.update(extra or {})
         if remote_id is not None:
             payload["remote_id"] = remote_id
             self._publish_remote_discovery(remote_id)
@@ -982,16 +1086,26 @@ def run_multi_address(
     _LOG.info("%s (%s): extended advertising with %d set(s)", name, own or "address unknown", sets)
     remembered = _recall_addresses()
     addresses = [*configured, *remembered]
+    keys = CommKeys()
+
+    def _publish_number(address: str, plaintext: bytes) -> None:
+        value = decode_number(plaintext)
+        mq.publish("NUMBER" if value is not None else "UNKNOWN", plaintext.hex(),
+                   extra={"address": hci_multi.format_address(address), "value": value,
+                          "encrypted": True})
 
     server = hci_multi.MultiAddressServer(
         name,
         addresses,
         protocol_factory=FastAttProtocol,
-        device_factory=lambda notify, _address_of: SwitchBotDevice(
+        device_factory=lambda notify, address_of: SwitchBotDevice(
             notify,
             lambda label, ph, remote_id, remote_slot: mq.publish(
                 label, ph, remote_id=remote_id, remote_slot=remote_slot
             ),
+            address_of=address_of,
+            keys=keys,
+            on_number=_publish_number,
         ),
         conn_min=WORWS_CONN_MIN,
         conn_max=WORWS_CONN_MAX,
@@ -1013,6 +1127,15 @@ def run_multi_address(
     def _control(action: str, payload: dict | None = None) -> bool:
         if action == "check_address":
             return server.serves_address(str((payload or {}).get("address") or ""))
+        if action == "comm_key":
+            # The key the remote was given for one of these addresses (or none, to forget it).
+            data = payload or {}
+            key_id = data.get("key_id")
+            keys.set(str(data.get("address") or ""), int(key_id) if key_id is not None else None,
+                     str(data.get("key") or "") or None)
+            _LOG.info("communication key %s for %s", "kept" if data.get("key") else "removed",
+                      data.get("address"))
+            return True
         # "addresses": Remote Studio allocated a new address and needs this controller to serve
         # it before the tile bound to it is ever pressed.
         wanted = list((payload or {}).get("addresses") or [])

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.7
+
+- Experimental: the number screen of a `0xF4` tile (+ and −) now reaches Home Assistant. The remote sends that value only to an address it holds a communication key for, and then talks to it like the app talks to an encrypted SwitchBot device: it asks for a session IV and sends the value encrypted. The Bridge now keeps such a key per address (bridge control action `comm_key` with `address`, `key_id` and `key`, kept across restarts), answers the IV request, decrypts the value and sends a `NUMBER` event with `value` (for example `25.0`) and `address`.
+
 ## 0.53.6
 
 - When the Bluetooth adapter check fails at start, the log now says why (the adapter could not be opened, the kernel refused the query, or the adapter does not support connectable extended advertising). Before, every failure showed the same message "does not report extended advertising support", which also appeared when the adapter simply could not be opened.
