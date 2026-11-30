@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.10
+
+- A request from Home Assistant to pause the Bridge before it manages the remote is answered with one plain log line instead of an error with a traceback. The Bridge manages the remote itself and keeps serving presses, so there is nothing to pause.
+
 ## 0.53.9
 
 - Fix tiles becoming unreachable until the add-on restarted. When a press's connection closed while Remote Studio was opening its own connection to the remote, the controller refused to start advertising again (status 0x09, connection limit) and the Bridge did not try again, so that tile's address stayed silent. The Bridge now retries after the Studio session and every two seconds until it succeeds.

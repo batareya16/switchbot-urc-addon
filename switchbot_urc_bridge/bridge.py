@@ -873,9 +873,16 @@ class Mqtt:
             ok = False
             error = ""
             try:
-                if action not in {"addresses", "check_address", "comm_key"}:
+                if action in {"pause", "resume"}:
+                    # Asked by Home Assistant before managing the remote over its own Bluetooth.
+                    # This bridge manages the remote itself and keeps advertising, so there is
+                    # nothing to pause; the answer says so, and the caller carries on.
+                    error = "not needed: the bridge manages the remote itself"
+                    _LOG.info("%s request ignored: %s", action, error)
+                elif action not in {"addresses", "check_address", "comm_key"}:
                     raise ValueError(f"unsupported bridge action: {action}")
-                ok = bool(handler(action, payload))
+                else:
+                    ok = bool(handler(action, payload))
             except Exception as err:  # noqa: BLE001 - report control failure over MQTT
                 error = str(err)
                 _LOG.exception("native bridge control %s failed", action or "request")
