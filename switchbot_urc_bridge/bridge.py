@@ -169,6 +169,8 @@ def aes_ctr(key: bytes, iv: bytes, data: bytes) -> bytes:
 _COMM_KEY_STORE = pathlib.Path("/data/comm_keys.json")
 IV_REQUEST = bytes.fromhex("570000000f2103")      # + key id
 NUMBER_VALUE_COMMAND = bytes.fromhex("0f780e")    # + value x10, big-endian (the app's TRV command)
+# Remote Studio's number command names its tile: 57 F0 04 <remote id> <slot> <value x10>.
+NUMBER_EVENT_MAGIC = bytes.fromhex("57f004")
 
 
 class CommKeys:
@@ -308,6 +310,16 @@ def decode_button(
 
 def decode_event_metadata(raw: bytes) -> dict[str, object]:
     """Decode source/key metadata without assuming one device family's button map."""
+    if len(raw) >= 10 and raw[:3] == NUMBER_EVENT_MAGIC:
+        return {
+            "device_type": "TRV",
+            "remote_id": raw[3:7].hex(),
+            "remote_slot": raw[7],
+            "button_id": "number",
+            "value": int.from_bytes(raw[8:10], "big") / 10,
+            "command": raw.hex(),
+            "metadata_version": 3,
+        }
     if len(raw) >= 13 and raw[:3] == BRIDGE_EVENT_MAGIC_V3:
         profile_id = raw[3]
         key_fun = int.from_bytes(raw[11:13], "big")
@@ -423,12 +435,34 @@ class SwitchBotDevice:
             # An encrypted device answers with a success byte, the key id and the IV's first two
             # bytes; the body is left out, as the remote does for a bare result.
             self._notify(bytes([0x01, key_id]) + self._iv[:2])
-            if self._is_immediate_retry(plaintext):
-                _LOG.info("duplicate encrypted command acknowledged without a second HA event")
-            elif self._on_number is not None:
-                self._on_number(address, plaintext)
+            # On an address with a key the remote encrypts every key of the tile, not only the
+            # number. The plaintext is the key's command without its leading 57, so an ordinary
+            # key (a bridge event or a light command) is handled exactly like its plain write.
+            command = b"\x57" + plaintext
+            if command[:3] == NUMBER_EVENT_MAGIC and len(command) >= 10:
+                # Studio's number command: the value of a named tile.
+                if self._is_immediate_retry(command):
+                    _LOG.info("duplicate number acknowledged without a second HA event")
+                else:
+                    remote_id, remote_slot = decode_event_source(command)
+                    self._on_button("NUMBER", command.hex(), remote_id, remote_slot)
+            elif decode_number(plaintext) is not None:
+                # The app's own TRV command, as on a tile Studio did not write.
+                if self._is_immediate_retry(plaintext):
+                    _LOG.info("duplicate encrypted command acknowledged without a second HA event")
+                elif self._on_number is not None:
+                    self._on_number(address, plaintext)
+            elif self._is_button_command(command):
+                self._press(command, acknowledged=True)
+            else:
+                # For example the raw metadata a + sends at the upper bound: nothing to report.
+                _LOG.info("encrypted command on %s is not a press or a value", address)
             return True
         return False
+
+    @staticmethod
+    def _is_button_command(raw: bytes) -> bool:
+        return len(raw) >= 3 and (raw[:2] == b"\x57\x0f" or raw[:3] == BRIDGE_EVENT_MAGIC_V3)
 
     def _is_immediate_retry(self, command: bytes) -> bool:
         """Recognize the firmware retry caused by a late/lost application ACK."""
@@ -445,32 +479,37 @@ class SwitchBotDevice:
             return
         # Native device pages carry their target's command verbatim. Unlike phone -> WoRWS control
         # traffic, the observed WoStrip press is not wrapped in the 0x95 AES session protocol.
-        if len(raw) >= 3 and (raw[:2] == b"\x57\x0f" or raw[:3] == BRIDGE_EVENT_MAGIC_V3):
-            ph = raw.hex()
-            metadata = decode_event_metadata(raw)
-            key_fun = metadata.get("button_function")
-            label = decode_button(
-                str(metadata["command"]), int(key_fun) if key_fun is not None else None,
-                str(metadata.get("device_type", "")),
-            )
-            remote_id, remote_slot = decode_event_source(raw)
-            _LOG.info(">>> BUTTON: %s (native plaintext command)", label)
-            # Native WoStrip writes are application transactions, even though the transport uses
-            # an ATT Write Command and therefore has no ATT-level response.  The real target sends
-            # a one-byte success result on cba20003.  WoRWS keeps the queued key command and retries
-            # the connection (up to five times in firmware) until it receives this notification.
-            # The app's common response parser accepts 0x01 as success for 57 0F 49 commands.
-            if raw[:3] in (b"\x57\x0f\x49", BRIDGE_EVENT_MAGIC_V3):
-                self._notify(b"\x01")
-                _LOG.info("native command ack -> 01")
-            # ACK is latency-sensitive; MQTT discovery/publication is not. Publish only after
-            # the ACK is on the ATT socket and absorb the firmware's immediate retransmission.
-            if self._is_immediate_retry(raw):
-                _LOG.info("duplicate native command acknowledged without a second HA event")
-            else:
-                self._on_button(label, ph, remote_id, remote_slot)
+        if self._is_button_command(raw):
+            self._press(raw, acknowledged=False)
             return
         _LOG.info("unhandled write: %s", raw.hex())
+
+    def _press(self, raw: bytes, *, acknowledged: bool) -> None:
+        """Report one key command; `acknowledged` when the encrypted reply already went out."""
+        ph = raw.hex()
+        metadata = decode_event_metadata(raw)
+        key_fun = metadata.get("button_function")
+        label = decode_button(
+            str(metadata["command"]), int(key_fun) if key_fun is not None else None,
+            str(metadata.get("device_type", "")),
+        )
+        remote_id, remote_slot = decode_event_source(raw)
+        _LOG.info(">>> BUTTON: %s (native %s command)", label,
+                  "encrypted" if acknowledged else "plaintext")
+        # Native WoStrip writes are application transactions, even though the transport uses
+        # an ATT Write Command and therefore has no ATT-level response.  The real target sends
+        # a one-byte success result on cba20003.  WoRWS keeps the queued key command and retries
+        # the connection (up to five times in firmware) until it receives this notification.
+        # The app's common response parser accepts 0x01 as success for 57 0F 49 commands.
+        if not acknowledged and raw[:3] in (b"\x57\x0f\x49", BRIDGE_EVENT_MAGIC_V3):
+            self._notify(b"\x01")
+            _LOG.info("native command ack -> 01")
+        # ACK is latency-sensitive; MQTT discovery/publication is not. Publish only after
+        # the ACK is on the ATT socket and absorb the firmware's immediate retransmission.
+        if self._is_immediate_retry(raw):
+            _LOG.info("duplicate native command acknowledged without a second HA event")
+        else:
+            self._on_button(label, ph, remote_id, remote_slot)
 
 
 def _uuid128_le(value: str) -> bytes:
@@ -1089,10 +1128,11 @@ def run_multi_address(
     keys = CommKeys()
 
     def _publish_number(address: str, plaintext: bytes) -> None:
-        value = decode_number(plaintext)
-        mq.publish("NUMBER" if value is not None else "UNKNOWN", plaintext.hex(),
-                   extra={"address": hci_multi.format_address(address), "value": value,
-                          "encrypted": True})
+        # `bridge_address`, not `address`: the integration reads `address` as the physical
+        # remote's address when it decides which remote an event belongs to.
+        mq.publish("NUMBER", plaintext.hex(),
+                   extra={"bridge_address": hci_multi.format_address(address),
+                          "value": decode_number(plaintext), "encrypted": True})
 
     server = hci_multi.MultiAddressServer(
         name,

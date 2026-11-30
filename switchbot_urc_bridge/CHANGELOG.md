@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.53.8
+
+- Reports the number of a **Thermostat** remote from Remote Studio 0.54.1 as a `NUMBER` press of that remote, with `value`, so its actions run in Home Assistant.
+- On an address the remote holds a key for, the remote encrypts every key of the tile, not only + and −. The Bridge now decrypts such a key and reports it as the same press as when it arrives unencrypted (for example `OFF`).
+- Fix: the `NUMBER` event of 0.53.7 carried the Bridge address as `address`, which Home Assistant reads as the address of the Universal Remote itself; it is now `bridge_address`.
+
 ## 0.53.7
 
 - Experimental: the number screen of a `0xF4` tile (+ and −) now reaches Home Assistant. The remote sends that value only to an address it holds a communication key for, and then talks to it like the app talks to an encrypted SwitchBot device: it asks for a session IV and sends the value encrypted. The Bridge now keeps such a key per address (bridge control action `comm_key` with `address`, `key_id` and `key`, kept across restarts), answers the IV request, decrypts the value and sends a `NUMBER` event with `value` (for example `25.0`) and `address`.
