@@ -188,9 +188,28 @@ class CommKeys:
                 with suppress(KeyError, TypeError, ValueError):
                     self._keys[hci_multi.normalise(address)] = (
                         int(entry["key_id"]), bytes.fromhex(entry["key"]))
+        # The last IV given for each key id. The remote can send a frame on a new connection with
+        # the IV of an earlier one, without asking again (seen on hardware).
+        self._last_iv: dict[int, bytes] = {}
 
     def get(self, address: str) -> tuple[int, bytes] | None:
         return self._keys.get(hci_multi.normalise(address or ""))
+
+    def by_key_id(self, key_id: int) -> tuple[int, bytes] | None:
+        """The key with this id, when exactly one address has it.
+
+        Every frame names its key id, and Studio gives each tile its own, so the key is found even
+        when the connection's address was not identified correctly.
+        """
+        found = {key for key in self._keys.values() if key[0] == key_id}
+        return next(iter(found)) if len(found) == 1 else None
+
+    def remember_iv(self, key_id: int, iv: bytes) -> None:
+        self._last_iv[key_id] = iv
+
+    def iv_for(self, key_id: int, prefix: bytes) -> bytes | None:
+        iv = self._last_iv.get(key_id)
+        return iv if iv is not None and iv[:2] == prefix else None
 
     def set(self, address: str, key_id: int | None, key_hex: str | None) -> None:
         """Keep (or, without a key, forget) the key the remote was given for `address`."""
@@ -411,54 +430,66 @@ class SwitchBotDevice:
 
     def _on_encrypted(self, raw: bytes) -> bool:
         """Answer the IV request and decrypt the frames of an address the remote holds a key for."""
-        address, entry = self._key()
-        if entry is None:
+        if self._keys is None or len(raw) < 5 or raw[0] != 0x57:
             return False
-        key_id, key = entry
-        if raw[:7] == IV_REQUEST and len(raw) == 8:
-            if raw[7] != key_id:
-                _LOG.warning("IV request for key id %02x on %s, which has key id %02x",
-                             raw[7], address, key_id)
+        address, entry = self._key()
+        request = raw[:7] == IV_REQUEST and len(raw) == 8
+        key_id = raw[7] if request else raw[1]
+        if entry is None or entry[0] != key_id:
+            # The address may be misidentified; the key id in the frame names the key itself.
+            found = self._keys.by_key_id(key_id)
+            if found is None:
+                if entry is not None and request:
+                    _LOG.warning("IV request for key id %02x on %s, which has key id %02x",
+                                 key_id, address, entry[0])
                 return False
+            _LOG.warning("key id %02x used on %s, which has %s; using the key with that id",
+                         key_id, address or "an unidentified address",
+                         f"key id {entry[0]:02x}" if entry else "no key")
+            entry = found
+        key = entry[1]
+        if request:
             # The reply carries the session IV in bytes 4..19 (the app's getRandom), after a
             # success byte.
             self._iv = os.urandom(16)
+            self._keys.remember_iv(key_id, self._iv)
             self._notify(b"\x01\x00\x00\x00" + self._iv)
             _LOG.info("IV request on %s answered (key id %02x)", address, key_id)
             return True
-        if len(raw) > 4 and raw[0] == 0x57 and raw[1] == key_id and self._iv is not None:
-            if raw[2:4] != self._iv[:2]:
-                _LOG.warning("encrypted write on %s does not carry this session's IV: %s",
-                             address, raw.hex())
-            plaintext = aes_ctr(key, self._iv, raw[4:])
-            _LOG.info(">>> ENCRYPTED on %s: %s", address, plaintext.hex())
-            # An encrypted device answers with a success byte, the key id and the IV's first two
-            # bytes; the body is left out, as the remote does for a bare result.
-            self._notify(bytes([0x01, key_id]) + self._iv[:2])
-            # On an address with a key the remote encrypts every key of the tile, not only the
-            # number. The plaintext is the key's command without its leading 57, so an ordinary
-            # key (a bridge event or a light command) is handled exactly like its plain write.
-            command = b"\x57" + plaintext
-            if command[:3] == NUMBER_EVENT_MAGIC and len(command) >= 10:
-                # Studio's number command: the value of a named tile.
-                if self._is_immediate_retry(command):
-                    _LOG.info("duplicate number acknowledged without a second HA event")
-                else:
-                    remote_id, remote_slot = decode_event_source(command)
-                    self._on_button("NUMBER", command.hex(), remote_id, remote_slot)
-            elif decode_number(plaintext) is not None:
-                # The app's own TRV command, as on a tile Studio did not write.
-                if self._is_immediate_retry(plaintext):
-                    _LOG.info("duplicate encrypted command acknowledged without a second HA event")
-                elif self._on_number is not None:
-                    self._on_number(address, plaintext)
-            elif self._is_button_command(command):
-                self._press(command, acknowledged=True)
+        iv = (self._iv if self._iv is not None and self._iv[:2] == raw[2:4]
+              else self._keys.iv_for(key_id, raw[2:4]))
+        if iv is None:
+            _LOG.warning("encrypted write on %s with an IV this bridge did not give: %s",
+                         address, raw.hex())
+            return False
+        plaintext = aes_ctr(key, iv, raw[4:])
+        _LOG.info(">>> ENCRYPTED on %s: %s", address, plaintext.hex())
+        # An encrypted device answers with a success byte, the key id and the IV's first two
+        # bytes; the body is left out, as the remote does for a bare result.
+        self._notify(bytes([0x01, key_id]) + iv[:2])
+        # On an address with a key the remote encrypts every key of the tile, not only the
+        # number. The plaintext is the key's command without its leading 57, so an ordinary
+        # key (a bridge event or a light command) is handled exactly like its plain write.
+        command = b"\x57" + plaintext
+        if command[:3] == NUMBER_EVENT_MAGIC and len(command) >= 10:
+            # Studio's number command: the value of a named tile.
+            if self._is_immediate_retry(command):
+                _LOG.info("duplicate number acknowledged without a second HA event")
             else:
-                # For example the raw metadata a + sends at the upper bound: nothing to report.
-                _LOG.info("encrypted command on %s is not a press or a value", address)
-            return True
-        return False
+                remote_id, remote_slot = decode_event_source(command)
+                self._on_button("NUMBER", command.hex(), remote_id, remote_slot)
+        elif decode_number(plaintext) is not None:
+            # The app's own TRV command, as on a tile Studio did not write.
+            if self._is_immediate_retry(plaintext):
+                _LOG.info("duplicate encrypted command acknowledged without a second HA event")
+            elif self._on_number is not None:
+                self._on_number(address, plaintext)
+        elif self._is_button_command(command):
+            self._press(command, acknowledged=True)
+        else:
+            # For example the raw metadata a + sends at the upper bound: nothing to report.
+            _LOG.info("encrypted command on %s is not a press or a value", address)
+        return True
 
     @staticmethod
     def _is_button_command(raw: bytes) -> bool:

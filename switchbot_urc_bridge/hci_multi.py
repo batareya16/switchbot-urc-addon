@@ -75,6 +75,8 @@ LE_ADV_SET_TERMINATED = 0x12
 # The remote often refuses the first one or two connection attempts (0x3e) and accepts a later
 # one, so a refused attempt is routine, not an error; only running out of attempts is.
 MANAGEMENT_CONNECT_ATTEMPTS = 6
+# How long to wait before trying again to enable refused advertising sets.
+REARM_RETRY_SECONDS = 2.0
 MANAGEMENT_CONNECT_RETRY_DELAY = 0.15
 # Link supervision timeout of a management connection, in 10 ms units. The remote stops
 # answering the radio while it writes flash after an IR transfer, and 4 s (the old value)
@@ -723,6 +725,9 @@ def _controller_locked(method):
 class MultiAddressServer:
     """Advertise and serve the native channel on several addresses from one controller."""
 
+    # A refused re-arm waiting to be retried (see _rearm); class default for bare instances.
+    _rearm_due: float | None = None
+
     def __init__(
         self,
         adapter: str,
@@ -755,6 +760,9 @@ class MultiAddressServer:
         self.advertising_sets = 0
         self.extended_advertising = False
         self._enable_frame = b""
+        # Set when re-enabling the advertising sets failed: a set used by a connection then stays
+        # off, and every tile on its address is unreachable until it is enabled again.
+        self._rearm_due: float | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._io_lock = threading.RLock()
@@ -1129,13 +1137,22 @@ class MultiAddressServer:
                          "query" if client.stage.startswith("query_") else
                          "handshake" if client.stage == "handshake" else "connect")
                 _LOG.warning("raw HCI management failed at %s: %s", client.stage, failure)
+                self._rearm_after_management()
                 return {"ok": False, "failed_stage": stage, "stage_detail": client.stage,
                         "error": str(failure), "iv": client.iv.hex(),
                         "responses": list(client.responses), "transport": "raw_hci",
                         "command_started": client.command_started,
                         "strict_accepted_codes": True}
             _LOG.info("raw HCI management complete; bridge stayed active")
+            self._rearm_after_management()
             return result
+
+    def _rearm_after_management(self) -> None:
+        """A re-arm refused during the session can succeed now that its connection is gone."""
+        with self._io_lock:
+            if self._rearm_due is not None:
+                self._rearm_due = time.monotonic()
+                self._retry_rearm()
 
     def _close_management(self, client: AttManagementClient, initiated: bool) -> None:
         client.closing = True
@@ -1173,13 +1190,31 @@ class MultiAddressServer:
     # -- the event loop ------------------------------------------------------------------
 
     def _rearm(self) -> None:
-        """A connectable set stops advertising once used; arm them all again."""
+        """A connectable set stops advertising once used; arm them all again.
+
+        The controller refuses while it is at its connection limit (status 0x09), which happens
+        when a management connection is being opened at the same moment (seen on hardware). The
+        set that served the closed connection would then stay off until the add-on restarted, so
+        a refusal is retried: after the management session and every couple of seconds.
+        """
         if self.channel is None:
             return
         try:
             self.channel.command(OP_LE_SET_EXT_ADV_ENABLE, self._enable_frame)
         except (OSError, TimeoutError) as err:
-            _LOG.warning("could not re-arm the advertising sets: %s", err)
+            if self._rearm_due is None:
+                _LOG.warning("could not re-arm the advertising sets (%s); retrying", err)
+            self._rearm_due = time.monotonic() + REARM_RETRY_SECONDS
+            return
+        if self._rearm_due is not None:
+            _LOG.info("advertising sets re-armed after an earlier refusal")
+        self._rearm_due = None
+
+    def _retry_rearm(self) -> None:
+        """Retry a refused re-arm once no management connection holds the controller."""
+        if (self._rearm_due is not None and time.monotonic() >= self._rearm_due
+                and self._central_client is None and self._central_link is None):
+            self._rearm()
 
     def _open_link(self, handle: int, peer: str) -> None:
         assert self.writer is not None
@@ -1204,6 +1239,7 @@ class MultiAddressServer:
         while not self._stop.is_set():
             with self._io_lock:
                 self._serve_once()
+                self._retry_rearm()
             # Give waiting MQTT control calls a chance to acquire ownership between reads.
             self._stop.wait(0.001)
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.53.9
+
+- Fix tiles becoming unreachable until the add-on restarted. When a press's connection closed while Remote Studio was opening its own connection to the remote, the controller refused to start advertising again (status 0x09, connection limit) and the Bridge did not try again, so that tile's address stayed silent. The Bridge now retries after the Studio session and every two seconds until it succeeds.
+- A Thermostat press is read even when the connection was put down to the wrong address: the key is found by the key id every encrypted frame carries (each Thermostat remote has its own). Before, such a press was logged as an unhandled write and nothing reached Home Assistant until the add-on restarted.
+- The Bridge keeps the last IV it gave for each key, so a press sent on a new connection with the IV of an earlier one, without asking again, is read too.
+
 ## 0.53.8
 
 - Reports the number of a **Thermostat** remote from Remote Studio 0.54.1 as a `NUMBER` press of that remote, with `value`, so its actions run in Home Assistant.
